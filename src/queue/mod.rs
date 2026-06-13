@@ -22,13 +22,15 @@ pub struct MailQueue {
     storage: Storage,
     smtp_client: Arc<SmtpClient>,
 
+    all_mails: Arc<Mutex<HashMap<Uuid, Mail>>>,
+
     high_priority_queue: Arc<Mutex<VecDeque<Mail>>>,
     normal_queue: Arc<Mutex<VecDeque<Mail>>>,
     low_queue: Arc<Mutex<VecDeque<Mail>>>,
 
-    sending: Arc<Mutex<HashMap<Uuid, Mail>>>,
-    sent: Arc<Mutex<VecDeque<Mail>>>,
-    dead_letters: Arc<Mutex<HashMap<Uuid, Mail>>>,
+    sending: Arc<Mutex<HashSet<Uuid>>>,
+    sent: Arc<Mutex<HashSet<Uuid>>>,
+    dead_letters: Arc<Mutex<HashSet<Uuid>>>,
 
     dedup_map: Arc<Mutex<HashMap<String, VecDeque<chrono::DateTime<Utc>>>>>,
 
@@ -36,6 +38,10 @@ pub struct MailQueue {
     notify_normal: Arc<Notify>,
 
     worker_stats: Arc<Mutex<Vec<WorkerStats>>>,
+
+    total_sent: Arc<Mutex<u64>>,
+    total_failed: Arc<Mutex<u64>>,
+    total_dead: Arc<Mutex<u64>>,
 
     recent_send_results: Arc<Mutex<VecDeque<(chrono::DateTime<Utc>, bool)>>>,
     recent_delivery_delays: Arc<Mutex<VecDeque<i64>>>,
@@ -57,13 +63,15 @@ impl MailQueue {
             storage,
             smtp_client: Arc::new(smtp_client),
 
+            all_mails: Arc::new(Mutex::new(HashMap::new())),
+
             high_priority_queue: Arc::new(Mutex::new(VecDeque::new())),
             normal_queue: Arc::new(Mutex::new(VecDeque::new())),
             low_queue: Arc::new(Mutex::new(VecDeque::new())),
 
-            sending: Arc::new(Mutex::new(HashMap::new())),
-            sent: Arc::new(Mutex::new(VecDeque::new())),
-            dead_letters: Arc::new(Mutex::new(HashMap::new())),
+            sending: Arc::new(Mutex::new(HashSet::new())),
+            sent: Arc::new(Mutex::new(HashSet::new())),
+            dead_letters: Arc::new(Mutex::new(HashSet::new())),
 
             dedup_map: Arc::new(Mutex::new(HashMap::new())),
 
@@ -71,6 +79,10 @@ impl MailQueue {
             notify_normal: Arc::new(Notify::new()),
 
             worker_stats: Arc::new(Mutex::new(worker_stats)),
+
+            total_sent: Arc::new(Mutex::new(0)),
+            total_failed: Arc::new(Mutex::new(0)),
+            total_dead: Arc::new(Mutex::new(0)),
 
             recent_send_results: Arc::new(Mutex::new(VecDeque::new())),
             recent_delivery_delays: Arc::new(Mutex::new(VecDeque::new())),
@@ -81,11 +93,24 @@ impl MailQueue {
 
     pub async fn load_from_storage(&self) -> Result<usize> {
         let mails = self.storage.load_queue()?;
+        let mut all_mails_map = HashMap::new();
         let mut count = 0;
 
         for mail in mails {
+            all_mails_map.insert(mail.mail_id, mail);
+        }
+
+        let mut sorted_mails: Vec<Mail> = all_mails_map.into_values().collect();
+        sorted_mails.sort_by_key(|m| m.created_at);
+
+        for mail in sorted_mails {
+            self.update_mail_state(mail.clone()).await;
             if mail.status == MailStatus::Dead {
-                self.dead_letters.lock().await.insert(mail.mail_id, mail);
+                self.dead_letters.lock().await.insert(mail.mail_id);
+                *self.total_dead.lock().await += 1;
+            } else if mail.status == MailStatus::Sent {
+                self.sent.lock().await.insert(mail.mail_id);
+                *self.total_sent.lock().await += 1;
             } else {
                 self.enqueue_internal(mail).await?;
             }
@@ -93,6 +118,10 @@ impl MailQueue {
         }
 
         Ok(count)
+    }
+
+    async fn update_mail_state(&self, mail: Mail) {
+        self.all_mails.lock().await.insert(mail.mail_id, mail);
     }
 
     pub async fn enqueue(
@@ -148,6 +177,7 @@ impl MailQueue {
             .append_mail(&mail)
             .map_err(|e| AppError::Internal(e.to_string()))?;
 
+        self.update_mail_state(mail.clone()).await;
         self.add_dedup_record(&req.to, &req.subject, now).await;
         self.enqueue_internal(mail.clone()).await?;
 
@@ -223,27 +253,7 @@ impl MailQueue {
     }
 
     pub async fn get_mail(&self, id: Uuid) -> Option<Mail> {
-        if let Some(m) = self.sending.lock().await.get(&id) {
-            return Some(m.clone());
-        }
-
-        if let Some(m) = self.dead_letters.lock().await.get(&id) {
-            return Some(m.clone());
-        }
-
-        for queue in [
-            &self.high_priority_queue,
-            &self.normal_queue,
-            &self.low_queue,
-        ] {
-            let q = queue.lock().await;
-            if let Some(m) = q.iter().find(|m| m.mail_id == id) {
-                return Some(m.clone());
-            }
-        }
-
-        let sent = self.sent.lock().await;
-        sent.iter().find(|m| m.mail_id == id).cloned()
+        self.all_mails.lock().await.get(&id).cloned()
     }
 
     pub async fn list_mails(
@@ -252,31 +262,8 @@ impl MailQueue {
         page: u32,
         page_size: u32,
     ) -> (Vec<Mail>, usize) {
-        let mut all_mails = Vec::new();
-
-        {
-            let high = self.high_priority_queue.lock().await;
-            all_mails.extend(high.iter().cloned());
-            let normal = self.normal_queue.lock().await;
-            all_mails.extend(normal.iter().cloned());
-            let low = self.low_queue.lock().await;
-            all_mails.extend(low.iter().cloned());
-        }
-
-        {
-            let sending = self.sending.lock().await;
-            all_mails.extend(sending.values().cloned());
-        }
-
-        {
-            let sent = self.sent.lock().await;
-            all_mails.extend(sent.iter().cloned());
-        }
-
-        {
-            let dead = self.dead_letters.lock().await;
-            all_mails.extend(dead.values().cloned());
-        }
+        let all = self.all_mails.lock().await;
+        let mut all_mails: Vec<Mail> = all.values().cloned().collect();
 
         if let Some(s) = status {
             all_mails.retain(|m| m.status == s);
@@ -292,78 +279,82 @@ impl MailQueue {
     }
 
     pub async fn list_dead_letters(&self, page: u32, page_size: u32) -> (Vec<Mail>, usize) {
-        let dead = self.dead_letters.lock().await;
-        let mut all: Vec<Mail> = dead.values().cloned().collect();
-        all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        let total = all.len();
+        let all = self.all_mails.lock().await;
+        let mut all_mails: Vec<Mail> = all
+            .values()
+            .filter(|m| m.status == MailStatus::Dead)
+            .cloned()
+            .collect();
+        all_mails.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let total = all_mails.len();
         let start = ((page - 1) * page_size) as usize;
-        let items: Vec<Mail> = all.into_iter().skip(start).take(page_size as usize).collect();
+        let items: Vec<Mail> = all_mails.into_iter().skip(start).take(page_size as usize).collect();
         (items, total)
     }
 
     pub async fn retry_dead_letter(&self, id: Uuid) -> Result<(), AppError> {
-        let mut dead = self.dead_letters.lock().await;
-        let mut mail = dead
-            .remove(&id)
+        let mut all = self.all_mails.lock().await;
+        let mut mail = all
+            .get(&id)
+            .cloned()
             .ok_or(AppError::MailNotFound(id))?;
+
+        if mail.status != MailStatus::Dead {
+            return Err(AppError::MailNotFound(id));
+        }
 
         mail.status = MailStatus::Pending;
         mail.retry_count = 0;
         mail.last_error = None;
         mail.next_retry_at = None;
 
+        all.insert(id, mail.clone());
+        drop(all);
+
+        self.dead_letters.lock().await.remove(&id);
+        *self.total_dead.lock().await -= 1;
+
         self.storage
             .update_mail(&mail)
             .map_err(|e| AppError::Internal(e.to_string()))?;
 
-        drop(dead);
         self.enqueue_internal(mail).await?;
         info!("Dead letter {} retried", id);
         Ok(())
     }
 
     pub async fn get_used_template_ids(&self) -> HashSet<String> {
+        let all = self.all_mails.lock().await;
         let mut ids = HashSet::new();
-
-        for queue in [
-            &self.high_priority_queue,
-            &self.normal_queue,
-            &self.low_queue,
-        ] {
-            let q = queue.lock().await;
-            for m in q.iter() {
+        for m in all.values() {
+            if m.status != MailStatus::Sent {
                 if let Some(tid) = &m.template_id {
                     ids.insert(tid.clone());
                 }
             }
         }
-
-        let sending = self.sending.lock().await;
-        for m in sending.values() {
-            if let Some(tid) = &m.template_id {
-                ids.insert(tid.clone());
-            }
-        }
-
-        let dead = self.dead_letters.lock().await;
-        for m in dead.values() {
-            if let Some(tid) = &m.template_id {
-                ids.insert(tid.clone());
-            }
-        }
-
         ids
     }
 
     pub async fn get_stats(&self) -> StatsResponse {
-        let pending_high = self.high_priority_queue.lock().await.len();
-        let pending_normal = self.normal_queue.lock().await.len();
-        let pending_low = self.low_queue.lock().await.len();
-        let pending = pending_high + pending_normal + pending_low;
+        let all = self.all_mails.lock().await;
+        let mut pending = 0;
+        let mut sending = 0;
+        let mut retrying = 0;
+        let mut sent = 0;
+        let mut dead = 0;
 
-        let sending = self.sending.lock().await.len();
-        let sent = self.sent.lock().await.len();
-        let dead = self.dead_letters.lock().await.len();
+        for m in all.values() {
+            match m.status {
+                MailStatus::Pending => pending += 1,
+                MailStatus::Sending => sending += 1,
+                MailStatus::Retrying => retrying += 1,
+                MailStatus::Sent => sent += 1,
+                MailStatus::Failed => {}
+                MailStatus::Dead => dead += 1,
+            }
+        }
+        drop(all);
 
         let one_hour_ago = Utc::now() - Duration::hours(1);
         let results = self.recent_send_results.lock().await;
@@ -389,9 +380,13 @@ impl MailQueue {
         StatsResponse {
             pending,
             sending,
+            retrying,
             sent,
             failed: 0,
             dead,
+            total_sent: *self.total_sent.lock().await,
+            total_failed: *self.total_failed.lock().await,
+            total_dead: *self.total_dead.lock().await,
             success_rate_last_hour: success_rate,
             avg_delivery_delay_ms: avg_delay,
         }
@@ -495,6 +490,10 @@ impl MailQueue {
         let storage = self.storage.clone();
         let recent_send_results = self.recent_send_results.clone();
         let recent_delivery_delays = self.recent_delivery_delays.clone();
+        let all_mails_clone = self.all_mails.clone();
+        let total_sent_clone = self.total_sent.clone();
+        let total_failed_clone = self.total_failed.clone();
+        let total_dead_clone = self.total_dead.clone();
 
         tokio::spawn(async move {
             loop {
@@ -511,7 +510,8 @@ impl MailQueue {
                     busy_start = Some(std::time::Instant::now());
 
                     mail.status = MailStatus::Sending;
-                    sending.lock().await.insert(mail.mail_id, mail.clone());
+                    sending.lock().await.insert(mail.mail_id);
+                    all_mails_clone.lock().await.insert(mail.mail_id, mail.clone());
                     let _ = storage.update_mail(&mail);
 
                     debug!("Worker {} processing mail {}", worker_id, mail.mail_id);
@@ -526,12 +526,9 @@ impl MailQueue {
                             mail.sent_at = Some(Utc::now());
                             let delay = (Utc::now() - mail.created_at).num_milliseconds();
 
-                            let mut sent_guard = sent.lock().await;
-                            sent_guard.push_back(mail.clone());
-                            while sent_guard.len() > 1000 {
-                                sent_guard.pop_front();
-                            }
-                            drop(sent_guard);
+                            sent.lock().await.insert(mail.mail_id);
+                            *total_sent_clone.lock().await += 1;
+                            all_mails_clone.lock().await.insert(mail.mail_id, mail.clone());
 
                             let mut results = recent_send_results.lock().await;
                             results.push_back((Utc::now(), true));
@@ -562,12 +559,21 @@ impl MailQueue {
                             mail.last_error = Some(truncated_error);
                             mail.retry_count += 1;
 
-                            if mail.retry_count >= MAX_RETRIES {
+                            let is_permanent = matches!(e, AppError::SmtpPermanentError(_));
+
+                            if is_permanent || mail.retry_count >= MAX_RETRIES {
                                 mail.status = MailStatus::Dead;
-                                dead_letters.lock().await.insert(mail.mail_id, mail.clone());
+                                dead_letters.lock().await.insert(mail.mail_id);
+                                *total_dead_clone.lock().await += 1;
+                                *total_failed_clone.lock().await += 1;
+                                all_mails_clone.lock().await.insert(mail.mail_id, mail.clone());
                                 error!(
-                                    "Mail {} failed after {} retries, moved to dead letter",
-                                    mail.mail_id, mail.retry_count
+                                    "Mail {} failed {} (retry {}/{}), moved to dead letter: {}",
+                                    mail.mail_id,
+                                    if is_permanent { "permanently" } else { "after" },
+                                    mail.retry_count,
+                                    MAX_RETRIES,
+                                    mail.last_error.as_deref().unwrap_or("unknown")
                                 );
                             } else {
                                 let backoff_seconds = match mail.retry_count {
@@ -583,10 +589,11 @@ impl MailQueue {
 
                                 mail.next_retry_at =
                                     Some(Utc::now() + Duration::seconds(backoff_seconds));
-                                mail.status = MailStatus::Pending;
+                                mail.status = MailStatus::Retrying;
+                                all_mails_clone.lock().await.insert(mail.mail_id, mail.clone());
 
                                 warn!(
-                                    "Mail {} failed (retry {}/{}), retrying in {}s: {}",
+                                    "Mail {} failed transiently (retry {}/{}), retrying in {}s: {}",
                                     mail.mail_id,
                                     mail.retry_count,
                                     MAX_RETRIES,
@@ -594,10 +601,17 @@ impl MailQueue {
                                     mail.last_error.as_deref().unwrap_or("unknown")
                                 );
 
+                                sending.lock().await.remove(&mail.mail_id);
+                                let _ = storage.update_mail(&mail);
+
                                 tokio::time::sleep(std::time::Duration::from_secs(
                                     backoff_seconds as u64,
                                 ))
                                 .await;
+
+                                mail.status = MailStatus::Pending;
+                                all_mails_clone.lock().await.insert(mail.mail_id, mail.clone());
+                                let _ = storage.update_mail(&mail);
 
                                 let notify = match mail.priority {
                                     Priority::High => {
@@ -620,6 +634,7 @@ impl MailQueue {
 
                     sending.lock().await.remove(&mail.mail_id);
                     let _ = storage.update_mail(&mail);
+                    all_mails_clone.lock().await.insert(mail.mail_id, mail.clone());
                 } else {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }

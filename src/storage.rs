@@ -37,12 +37,10 @@ impl Storage {
             }
             match serde_json::from_str::<Mail>(&line) {
                 Ok(mut mail) => {
-                    if mail.status == MailStatus::Sending {
+                    if mail.status == MailStatus::Sending || mail.status == MailStatus::Retrying {
                         mail.status = MailStatus::Pending;
                     }
-                    if mail.status != MailStatus::Sent && mail.status != MailStatus::Dead {
-                        mails.push(mail);
-                    }
+                    mails.push(mail);
                 }
                 Err(e) => {
                     warn!("Failed to parse line {}: {}", line_num, e);

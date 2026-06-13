@@ -179,6 +179,7 @@ async fn main() -> Result<()> {
     HttpServer::new(move || {
         App::new()
             .wrap(AuthMiddleware::new(config_clone.api_key.clone()))
+            .app_data(web::PayloadConfig::new(30 * 1024 * 1024))
             .app_data(web::Data::new(queue_clone.clone()))
             .app_data(web::Data::new(template_engine_clone.clone()))
             .route("/api/mails", web::post().to(create_mail))

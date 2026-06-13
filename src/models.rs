@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub enum MailStatus {
     Pending,
     Sending,
+    Retrying,
     Sent,
     Failed,
     Dead,
@@ -101,9 +102,13 @@ pub struct UpdateTemplateRequest {
 pub struct StatsResponse {
     pub pending: usize,
     pub sending: usize,
+    pub retrying: usize,
     pub sent: usize,
     pub failed: usize,
     pub dead: usize,
+    pub total_sent: u64,
+    pub total_failed: u64,
+    pub total_dead: u64,
     pub success_rate_last_hour: f64,
     pub avg_delivery_delay_ms: i64,
 }
@@ -150,8 +155,10 @@ pub enum AppError {
     TemplateInUse(String),
     #[error("invalid attachment: {0}")]
     InvalidAttachment(String),
-    #[error("smtp error: {0}")]
-    SmtpError(String),
+    #[error("transient smtp error: {0}")]
+    SmtpTransientError(String),
+    #[error("permanent smtp error: {0}")]
+    SmtpPermanentError(String),
     #[error("unauthorized")]
     Unauthorized,
     #[error("internal error: {0}")]
@@ -168,7 +175,9 @@ impl actix_web::ResponseError for AppError {
             }
             AppError::TemplateInUse(_) => actix_web::http::StatusCode::BAD_REQUEST,
             AppError::InvalidAttachment(_) => actix_web::http::StatusCode::BAD_REQUEST,
-            AppError::SmtpError(_) => actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::SmtpTransientError(_) | AppError::SmtpPermanentError(_) => {
+                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
             AppError::Unauthorized => actix_web::http::StatusCode::UNAUTHORIZED,
             AppError::Internal(_) => actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
         }

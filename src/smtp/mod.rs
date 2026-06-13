@@ -7,7 +7,7 @@ use lettre::{Message, SmtpTransport, Transport};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 const MAX_SINGLE_ATTACHMENT_MB: usize = 10;
 const MAX_TOTAL_ATTACHMENT_MB: usize = 25;
@@ -96,19 +96,49 @@ impl SmtpClient {
                 Ok(())
             }
             Err(e) => {
-                let is_connection_error = e.to_string().to_lowercase().contains("connection")
-                    || e.to_string().to_lowercase().contains("timed out")
-                    || e.to_string().to_lowercase().contains("refused");
+                let err_str = e.to_string().to_lowercase();
+                let is_connection_error = err_str.contains("connection")
+                    || err_str.contains("timed out")
+                    || err_str.contains("refused")
+                    || err_str.contains("timeout")
+                    || err_str.contains("temporarily")
+                    || err_str.contains("421")
+                    || err_str.contains("450")
+                    || err_str.contains("451")
+                    || err_str.contains("452");
+
+                let is_permanent_error = err_str.contains("550")
+                    || err_str.contains("551")
+                    || err_str.contains("552")
+                    || err_str.contains("553")
+                    || err_str.contains("554")
+                    || err_str.contains("no such user")
+                    || err_str.contains("user unknown")
+                    || err_str.contains("invalid recipient")
+                    || err_str.contains("relay denied")
+                    || err_str.contains("content blocked")
+                    || err_str.contains("spam");
 
                 if is_connection_error {
                     warn!(
-                        "SMTP connection error for mail {}, triggering reconnect: {}",
+                        "SMTP transient error for mail {}, triggering reconnect: {}",
                         mail_id, e
                     );
                     let _ = self.reconnect().await;
+                    Err(AppError::SmtpTransientError(e.to_string()))
+                } else if is_permanent_error {
+                    error!(
+                        "SMTP permanent error for mail {}, will not retry: {}",
+                        mail_id, e
+                    );
+                    Err(AppError::SmtpPermanentError(e.to_string()))
+                } else {
+                    warn!(
+                        "SMTP error for mail {}, treating as transient: {}",
+                        mail_id, e
+                    );
+                    Err(AppError::SmtpTransientError(e.to_string()))
                 }
-
-                Err(AppError::SmtpError(e.to_string()))
             }
         }
     }
@@ -128,27 +158,32 @@ impl SmtpClient {
             "text/plain; charset=utf-8"
         };
 
-        let mut multipart = MultiPart::alternative().singlepart(
-            SinglePart::builder()
-                .header(lettre::message::header::ContentType::parse(content_type)?)
-                .body(mail.body.content.clone()),
-        );
+        let body_part = SinglePart::builder()
+            .header(lettre::message::header::ContentType::parse(content_type)?)
+            .body(mail.body.content.clone());
 
-        for att in &mail.attachments {
-            let decoded = base64::engine::general_purpose::STANDARD.decode(&att.content_base64)?;
-            let content_type = if att.content_type.is_empty() {
-                "application/octet-stream".to_string()
-            } else {
-                att.content_type.clone()
-            };
+        if mail.attachments.is_empty() {
+            let email = builder.singlepart(body_part)?;
+            Ok(email)
+        } else {
+            let mut mixed = MultiPart::mixed().singlepart(body_part);
 
-            let attachment = LettreAttachment::new(att.filename.clone())
-                .body(decoded, content_type.parse()?);
-            multipart = multipart.singlepart(attachment);
+            for att in &mail.attachments {
+                let decoded = base64::engine::general_purpose::STANDARD.decode(&att.content_base64)?;
+                let content_type = if att.content_type.is_empty() {
+                    "application/octet-stream".to_string()
+                } else {
+                    att.content_type.clone()
+                };
+
+                let attachment = LettreAttachment::new(att.filename.clone())
+                    .body(decoded, content_type.parse()?);
+                mixed = mixed.singlepart(attachment);
+            }
+
+            let email = builder.multipart(mixed)?;
+            Ok(email)
         }
-
-        let email = builder.multipart(multipart)?;
-        Ok(email)
     }
 
     pub fn masked_config(&self) -> String {
